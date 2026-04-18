@@ -1,0 +1,289 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pointSchema, postSchema } from "@pinpoint/contracts";
+import { S3Client, write } from "bun";
+import { exiftool } from "exiftool-vendored";
+import { fileTypeFromBuffer } from "file-type";
+import heicConvert from "heic-convert";
+import { v7 as uuidv7 } from "uuid";
+import type { z } from "zod";
+import { protectedProcedure, publicProcedure } from "../../libs/orpc-procedures";
+import { ProfileService } from "../profile/profile-service";
+import { VoteService } from "../vote/vote-service";
+import { getStrongestCluster } from "./location-util";
+import { PostService } from "./post-service";
+
+export const uploadToR2 = async (postId: string, file: File, index: number) => {
+  const fileBuffer = await file.arrayBuffer();
+  let uploadMimeType = (await fileTypeFromBuffer(fileBuffer))?.mime;
+
+  let fileExtension = file.name.split(".").pop();
+  let body = fileBuffer;
+
+  if (uploadMimeType === "image/heic" || uploadMimeType === "image/heif") {
+    body = await heicConvert({
+      buffer: Buffer.from(fileBuffer),
+      format: "JPEG",
+      quality: 1,
+    });
+
+    fileExtension = "jpg";
+    uploadMimeType = "image/jpeg";
+  }
+
+  const s3 = new S3Client({
+    accessKeyId: process.env.CLOUDFLARE_R2_ACCESS_KEY_ID,
+    secretAccessKey: process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
+    bucket: process.env.CLOUDFLARE_R2_BUCKET_NAME,
+    endpoint: `https://${process.env.CLOUDFLARE_R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+  });
+
+  const key = `${postId}/${index}`;
+  await write(s3.file(`${key}.${fileExtension}`), new Blob([body], { type: uploadMimeType }));
+
+  Bun.gc(true); // heic-convert has some sort of memory leak.
+
+  return `${key}.${fileExtension}`;
+};
+
+export const postRouter = {
+  createPost: protectedProcedure.posts.createPost.handler(
+    async ({ input, context, errors: { UNPROCESSABLE_CONTENT, NOT_FOUND, INTERNAL_SERVER_ERROR } }) => {
+      const id = uuidv7();
+
+      const profileDocument = await ProfileService.findById(context.user.id);
+      if (!profileDocument) {
+        throw NOT_FOUND({
+          data: { message: `Profile with id ${context.user.id} not found` },
+        });
+      }
+
+      const synthesisedImages = await Promise.all(
+        input.images.map(async (file, index) => {
+          const originalBuffer = await file.arrayBuffer();
+
+          const tempDir = tmpdir();
+          const inputPath = join(tempDir, `${uuidv7()}-${file.name}`);
+          await Bun.write(inputPath, originalBuffer);
+
+          try {
+            // Read EXIF from the original file before conversion
+            const exifTags = await exiftool.read(inputPath);
+            const latitude = exifTags.GPSLatitude;
+            const longitude = exifTags.GPSLongitude;
+
+            if (latitude === undefined || longitude === undefined) {
+              throw UNPROCESSABLE_CONTENT({
+                data: {
+                  message: `Image ${file.name} does not contain GPS coordinates.`,
+                },
+              });
+            }
+
+            // TODO investigate why zod doesn't throw ts error when modifying invalid parse
+            const location: z.infer<typeof pointSchema> = pointSchema.parse({
+              type: "Point",
+              coordinates: [longitude, latitude],
+            });
+
+            // upload image to R2
+            const suburl = await uploadToR2(id, file, index);
+
+            return {
+              suburl,
+              location,
+            };
+          } finally {
+            Bun.file(inputPath).delete();
+          }
+        })
+      );
+
+      const { center: location, finalCluster } = getStrongestCluster(synthesisedImages.map((image) => image.location));
+
+      if (finalCluster.length !== synthesisedImages.length) {
+        throw UNPROCESSABLE_CONTENT({
+          data: {
+            message: "The images provided are too geographically spread apart. Please provide images that are closer together.",
+          },
+        });
+      }
+
+      const postDoc: z.infer<typeof postSchema> = {
+        _id: id,
+        authorId: context.user.id,
+        authorSnapshot: {
+          name: context.user.name,
+          image: context.user.image ?? "",
+        },
+        title: input.title,
+        caption: input.caption,
+        images: synthesisedImages,
+        location,
+        metrics: {
+          upvotes: 0,
+          downvotes: 0,
+          comments: 0,
+        },
+        createdAt: new Date(),
+      };
+
+      const tryParse = postSchema.safeParse(postDoc);
+
+      if (!tryParse.success) {
+        throw INTERNAL_SERVER_ERROR({
+          data: {
+            message: `Failed to conform: ${tryParse.error.issues.map((issue) => issue.message).join(", ")}`,
+          },
+        });
+      }
+
+      try {
+        await PostService.insertOne(postDoc);
+      } catch (error) {
+        throw INTERNAL_SERVER_ERROR({
+          data: {
+            message: `Failed to insert document by _id=${id}. ${error}`,
+          },
+        });
+      }
+
+      return { id };
+    }
+  ),
+
+  deletePost: protectedProcedure.posts.deletePost.handler(async ({ input, context, errors: { NOT_FOUND, INTERNAL_SERVER_ERROR } }) => {
+    const post = await PostService.findById(input.id).select({ _id: 1, authorId: 1 }).lean();
+
+    if (!post) {
+      throw NOT_FOUND({
+        data: {
+          message: `Post with id ${input.id} not found.`,
+        },
+      });
+    }
+
+    if (post.authorId !== context.user.id) {
+      // throwing NOT_FOUND for security.
+      throw NOT_FOUND({
+        data: {
+          message: `Post with id ${input.id} not found.`,
+        },
+      });
+    }
+
+    try {
+      const deleteResult = await PostService.deleteOne({ _id: input.id });
+      if (deleteResult.deletedCount === 1) return { success: true };
+      return { success: false };
+    } catch (error) {
+      throw INTERNAL_SERVER_ERROR({
+        data: {
+          message: `DB failed to delete post with id ${input.id}: ${error}`,
+        },
+      });
+    }
+  }),
+
+  editPost: protectedProcedure.posts.editPost.handler(
+    async ({ input, context, errors: { INTERNAL_SERVER_ERROR, NOT_FOUND, UNPROCESSABLE_CONTENT } }) => {
+      const post = await PostService.findById(input.id).select({ _id: 1, authorId: 1 }).lean();
+
+      if (!post) {
+        throw NOT_FOUND({
+          data: {
+            message: `Post with id ${input.id} not found.`,
+          },
+        });
+      }
+
+      if (post.authorId !== context.user.id) {
+        // throwing NOT_FOUND for security.
+        throw NOT_FOUND({
+          data: {
+            message: `Post with id ${input.id} not found.`,
+          },
+        });
+      }
+
+      if (!input.title && !input.caption) {
+        throw UNPROCESSABLE_CONTENT({
+          data: {
+            message: "No fields provided to update.",
+          },
+        });
+      }
+
+      const postUpdate = {
+        editedAt: new Date(),
+        ...(input.title !== undefined && { title: input.title }),
+        ...(input.caption !== undefined && { caption: input.caption }),
+      };
+
+      const tryParse = postSchema
+        .pick({ title: true, caption: true, editedAt: true })
+        .partial({ title: true, caption: true })
+        .safeParse(postUpdate);
+
+      if (!tryParse.success) {
+        throw UNPROCESSABLE_CONTENT({
+          data: {
+            message: `Failed to conform: ${tryParse.error.issues.map((issue) => issue.message).join(", ")}`,
+          },
+        });
+      }
+
+      try {
+        const result = await PostService.updateOne({ _id: input.id, authorId: context.user.id }, { $set: tryParse.data });
+        if (result.matchedCount === 0) return { success: true };
+        return { success: false };
+      } catch (error) {
+        throw INTERNAL_SERVER_ERROR({
+          data: {
+            message: `DB failed to edit post with id ${input.id}. ${error}`,
+          },
+        });
+      }
+    }
+  ),
+
+  getPostsByProfileId: protectedProcedure.posts.getPostsByProfileId.handler(
+    async ({ input }) => await PostService.find({ authorId: input.profileId }).sort({ createdAt: -1 }).lean()
+  ),
+
+  getPostById: protectedProcedure.posts.getPostById.handler(async ({ input, errors: { NOT_FOUND } }) => {
+    const post = await PostService.findById(input.id).lean();
+
+    if (!post) {
+      throw NOT_FOUND({
+        data: {
+          message: `Post with id ${input.id} not found`,
+        },
+      });
+    }
+
+    return post;
+  }),
+
+  // TODO: DELETE IN PRODUCTION, ENDPOINT JUST FOR MVP
+  getAllPosts: publicProcedure.posts.getAllPosts.handler(async ({ context }) => {
+    const documents = await PostService.find({}).sort({ createdAt: -1 }).lean();
+
+    if (!context || !context.user) return documents;
+
+    const postIds = documents.map((doc) => doc._id);
+
+    const votes = await VoteService.find({
+      postId: { $in: postIds },
+      // biome-ignore lint/style/noNonNullAssertion: already checked for context
+      authorId: context!.user!.id,
+    });
+
+    const voteMap = new Map(votes.map((v) => [v.postId.toString(), v.voteValue]));
+
+    return documents.map((doc) => ({
+      ...doc,
+      vote: voteMap.get(doc._id.toString()),
+    }));
+  }),
+};
